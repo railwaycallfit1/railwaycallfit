@@ -4,10 +4,13 @@ from flask_cors import CORS, cross_origin
 import os
 import re
 import json
+import math
 import hmac
 import bcrypt
+import unicodedata
 import urllib.request
 import urllib.parse
+from datetime import datetime, timezone
 
 app = Flask(__name__)
 
@@ -1521,6 +1524,283 @@ def eliminar_plan_semanal(id):
 
     return jsonify({
         "mensaje": "Plan semanal eliminado correctamente"
+    })
+
+
+# ============================================================
+# COMPRAS (lista de compras registrada + historial)
+# ============================================================
+#
+# Tablas:
+#   compras          -> una fila por compra registrada (quién, cuándo, alcance)
+#   compras_detalle  -> una fila por ingrediente comprado (se borra sola si se borra la compra)
+#
+# La fecha se guarda en hora UTC y se devuelve en formato ISO con "Z"
+# (2026-11-30T12:30:00Z): cada celular la muestra en su hora local.
+
+DIAS_COMPRA_VALIDOS = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
+ALCANCES_COMPRA_VALIDOS = ("semana", "dia")
+COMPRAS_MAX_ITEMS = 300
+
+
+def sin_tildes(texto):
+    descompuesto = unicodedata.normalize("NFD", str(texto or ""))
+    return "".join(c for c in descompuesto if unicodedata.category(c) != "Mn")
+
+
+def fecha_iso(fecha):
+    return fecha.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Valida un ingrediente que manda la app. Devuelve (nombre, cantidad, unidad) o None si no sirve.
+# cantidad y unidad pueden ser None (ingredientes "a gusto", sin cantidad).
+def limpiar_item_compra(item):
+
+    if not isinstance(item, dict):
+        return None
+
+    nombre = str(item.get("nombre") or "").strip()[:120]
+
+    if not nombre:
+        return None
+
+    cantidad = item.get("cantidad")
+
+    if cantidad is None or cantidad == "":
+        cantidad = None
+    else:
+        if isinstance(cantidad, bool):
+            return None
+        try:
+            cantidad = round(float(cantidad), 2)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(cantidad) or cantidad < 0 or cantidad > 99999999:
+            return None
+
+    unidad = str(item.get("unidad") or "").strip()[:20] or None
+
+    return (nombre, cantidad, unidad)
+
+
+# Registrar una compra (con todos sus ingredientes) en una sola transacción:
+# o se guarda todo o no se guarda nada.
+#   body: {
+#     "Usuario_id": 5,
+#     "alcance": "semana" | "dia",
+#     "dia": "lunes",            (solo si alcance = "dia")
+#     "items": [ { "nombre": "arroz", "cantidad": 500, "unidad": "g" }, ... ]
+#   }
+@app.route("/compras", methods=["POST"])
+def crear_compra():
+
+    datos = request.get_json(silent=True) or {}
+
+    try:
+        usuario_id = int(datos.get("Usuario_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Falta el usuario"}), 400
+
+    alcance = str(datos.get("alcance") or "").strip().lower()
+
+    if alcance not in ALCANCES_COMPRA_VALIDOS:
+        return jsonify({"error": "El alcance debe ser semana o dia"}), 400
+
+    dia = None
+
+    if alcance == "dia":
+        dia = sin_tildes(datos.get("dia")).strip().lower()
+        if dia not in DIAS_COMPRA_VALIDOS:
+            return jsonify({"error": "El día no es válido"}), 400
+
+    items_crudos = datos.get("items")
+
+    if not isinstance(items_crudos, list) or len(items_crudos) == 0:
+        return jsonify({"error": "Tildá al menos un ingrediente para registrar la compra"}), 400
+
+    if len(items_crudos) > COMPRAS_MAX_ITEMS:
+        return jsonify({"error": "Hay demasiados ingredientes en una sola compra"}), 400
+
+    items = []
+
+    for crudo in items_crudos:
+        item = limpiar_item_compra(crudo)
+        if item is None:
+            return jsonify({"error": "Hay un ingrediente con datos inválidos"}), 400
+        items.append(item)
+
+    cursor = mysql.connection.cursor()
+
+    cursor.execute("SELECT 1 FROM usuario WHERE id = %s", (usuario_id,))
+
+    if cursor.fetchone() is None:
+        cursor.close()
+        return jsonify({"error": "Usuario no encontrado"}), 404
+
+    ahora = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    try:
+        cursor.execute("""
+            INSERT INTO compras
+            (
+                Usuario_id,
+                fecha_compra,
+                alcance,
+                dia,
+                total_items
+            )
+            VALUES (%s, %s, %s, %s, %s)
+        """, (
+            usuario_id,
+            ahora,
+            alcance,
+            dia,
+            len(items)
+        ))
+
+        id_compra = cursor.lastrowid
+
+        cursor.executemany("""
+            INSERT INTO compras_detalle
+            (
+                id_compra,
+                nombre,
+                cantidad,
+                unidad
+            )
+            VALUES (%s, %s, %s, %s)
+        """, [(id_compra, nombre, cantidad, unidad) for (nombre, cantidad, unidad) in items])
+
+        mysql.connection.commit()
+
+    except Exception as error:
+        mysql.connection.rollback()
+        cursor.close()
+        print("Error al registrar la compra:", error)
+        return jsonify({
+            "error": "No se pudo registrar la compra"
+        }), 500
+
+    cursor.close()
+
+    return jsonify({
+        "mensaje": "Compra registrada correctamente",
+        "id_compra": id_compra,
+        "total_items": len(items),
+        "fecha_compra": fecha_iso(ahora)
+    }), 201
+
+
+# Historial: compras de un usuario, la más reciente primero (sin los ingredientes).
+#   GET /compras?Usuario_id=5
+@app.route("/compras", methods=["GET"])
+def obtener_compras():
+
+    try:
+        usuario_id = int(request.args.get("Usuario_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Falta el usuario"}), 400
+
+    cursor = mysql.connection.cursor()
+
+    cursor.execute("""
+        SELECT
+            id_compra,
+            Usuario_id,
+            fecha_compra,
+            alcance,
+            dia,
+            total_items
+        FROM compras
+        WHERE Usuario_id = %s
+        ORDER BY fecha_compra DESC, id_compra DESC
+    """, (usuario_id,))
+
+    compras = cursor.fetchall()
+
+    cursor.close()
+
+    resultado = []
+
+    for compra in compras:
+        resultado.append({
+            "id_compra": compra[0],
+            "Usuario_id": compra[1],
+            "fecha_compra": fecha_iso(compra[2]),
+            "alcance": compra[3],
+            "dia": compra[4],
+            "total_items": compra[5]
+        })
+
+    return jsonify(resultado)
+
+
+# Detalle de una compra: sus datos y la lista de ingredientes.
+#   GET /compras/12?Usuario_id=5   (Usuario_id es opcional: si viene, la compra tiene que ser de ese usuario)
+@app.route("/compras/<int:id>", methods=["GET"])
+def obtener_compra(id):
+
+    usuario_id = None
+
+    if request.args.get("Usuario_id") is not None:
+        try:
+            usuario_id = int(request.args.get("Usuario_id"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "El usuario no es válido"}), 400
+
+    cursor = mysql.connection.cursor()
+
+    cursor.execute("""
+        SELECT
+            id_compra,
+            Usuario_id,
+            fecha_compra,
+            alcance,
+            dia,
+            total_items
+        FROM compras
+        WHERE id_compra = %s
+    """, (id,))
+
+    compra = cursor.fetchone()
+
+    if not compra or (usuario_id is not None and compra[1] != usuario_id):
+        cursor.close()
+        return jsonify({"error": "Compra no encontrada"}), 404
+
+    cursor.execute("""
+        SELECT
+            id_detalle,
+            nombre,
+            cantidad,
+            unidad
+        FROM compras_detalle
+        WHERE id_compra = %s
+        ORDER BY nombre, id_detalle
+    """, (id,))
+
+    detalle = cursor.fetchall()
+
+    cursor.close()
+
+    items = []
+
+    for fila in detalle:
+        items.append({
+            "id_detalle": fila[0],
+            "nombre": fila[1],
+            "cantidad": float(fila[2]) if fila[2] is not None else None,
+            "unidad": fila[3]
+        })
+
+    return jsonify({
+        "id_compra": compra[0],
+        "Usuario_id": compra[1],
+        "fecha_compra": fecha_iso(compra[2]),
+        "alcance": compra[3],
+        "dia": compra[4],
+        "total_items": compra[5],
+        "items": items
     })
 
 
